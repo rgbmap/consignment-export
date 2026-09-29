@@ -1,0 +1,30 @@
+[package]
+name = "consignment-export"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Extract RGB consignment files from an encrypted rgb-lib wallet backup"
+repository = "https://github.com/rgbmap/consignment-export"
+keywords = ["rgb", "bitcoin", "consignment", "backup"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "consignment-export"
+path = "src/main.rs"
+
+# rgb-lib's `restore_backup` is a free function and needs no indexer, so neither the electrum
+# nor the esplora feature is pulled in: this tool never opens a socket.
+#
+# rgb-ops and rgb-schemas are rgb-lib's own transitive dependencies, pinned to the same
+# versions, declared here so consignments can be parsed: every consignment carries the genesis
+# of its asset, which is how each file is filed under the asset's name. Nothing is validated
+# and nothing is sent anywhere.
+[dependencies]
+rgb-lib = { version = "=0.3.0-beta.7", default-features = false }
+rgb-ops = { version = "=0.11.1-rc.11", default-features = false }
+rgb-schemas = { version = "=0.11.1-rc.11", default-features = false }
+
+[profile.release]
+strip = true
+opt-level = "z"
+lto = true

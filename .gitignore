@@ -1,0 +1,16 @@
+/target
+Cargo.lock.bak
+
+# Local development notes, not part of the tool.
+CLAUDE.md
+
+# Anything the tool produces. A consignment carries other people's amounts; it must never be
+# committed by accident.
+/consignments
+*.rgb
+*.rgbc
+*.rgb_backup
+
+# The exception: the test fixture is rgb-lib-wasm's public regtest transfer — an asset that
+# exists only to be read in tests, with no real holder's amounts in it.
+!tests/fixtures/transfer_nia_regtest.rgb
