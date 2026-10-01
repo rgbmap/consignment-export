@@ -1,16 +1,22 @@
 # consignment-export
 
-Extract RGB consignments from an encrypted `rgb-lib` wallet backup.
+Extract RGB consignments from an encrypted `rgb-lib` wallet backup — the data-directory archive a
+native wallet writes, or the encrypted file a browser wallet on the wasm bindings writes.
 
 Runs locally. The backup, the password and the consignments are never sent anywhere.
 
 ## Background
 
-An RGB wallet stores every consignment it has issued, sent or received as a file in its own data
-directory, and `rgb-lib`'s backup packs that directory whole. The methods that return a
-consignment's path live in `rgb-lib`'s `rust_only` module and are not exposed through the FFI, so
-wallets built on the language bindings cannot offer an export. Reading a backup is currently the
-only route for those wallets.
+An RGB wallet built natively stores every consignment it has issued, sent or received as a file in
+its own data directory, and `rgb-lib`'s backup packs that directory whole. The methods that return
+a consignment's path live in `rgb-lib`'s `rust_only` module and are not exposed through the FFI,
+so wallets built on the language bindings cannot offer an export. Reading a backup is the only
+route for those wallets.
+
+A browser wallet on the wasm bindings has no data directory: it keeps its consignments in memory
+and writes them into its encrypted backup as JSON fields, in a smaller envelope of its own. This
+reads that envelope too, with the same key derivation and cipher the bindings use. A backup made
+by a build that does not record its consignments decrypts fine and simply holds none.
 
 ## Install
 
@@ -35,6 +41,9 @@ consignment-export <backup-file> [--out <dir>] [--password-file <file>] [--flat]
   --password-file <file>  read the backup password from this file instead of asking
   --flat                  one .rgb file per consignment instead of one zip per asset
 ```
+
+The backup shape is detected from the file: the data-directory archive a native wallet writes,
+or the encrypted JSON a browser wasm wallet writes.
 
 ```sh
 consignment-export wallet-backup.rgb_backup

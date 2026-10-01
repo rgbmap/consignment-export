@@ -1,7 +1,10 @@
 //! Extract RGB consignment files from an encrypted rgb-lib wallet backup.
 //!
-//! A wallet stores its consignments as files in its data directory, and `rgb-lib`'s backup packs
-//! that directory whole. This reads such an archive and writes the consignments out.
+//! Two wallet shapes write two backup shapes, and this reads both. A native wallet stores its
+//! consignments as files in its data directory, and `rgb-lib`'s backup packs that directory
+//! whole. A browser wallet built on the wasm bindings has no data directory: it keeps its
+//! consignments in memory and writes them into an encrypted JSON payload. Either way the
+//! consignments come out here.
 //!
 //! Nothing leaves the machine: no indexer, no proxy, no network.
 //!
@@ -45,6 +48,9 @@ Extract RGB consignments from an encrypted rgb-lib wallet backup.
     --out <dir>             where to write the consignments (default: ./consignments)
     --password-file <file>  read the backup password from this file instead of asking
     --flat                  write one .rgb file per consignment instead of one zip per asset
+
+The backup can be the data-directory archive a native rgb-lib wallet writes, or the
+encrypted JSON file a browser wallet on the wasm bindings writes.
 
 The password is never taken as a command-line argument: arguments are visible to every other
 process on the machine and are kept in shell history. Set CONSIGNMENT_BACKUP_PASSWORD, point
@@ -490,6 +496,126 @@ impl ZipArchive {
     }
 }
 
+// --- browser wasm wallet backups -------------------------------------------------------
+//
+// A wallet on the wasm bindings has no data directory: its consignments live in memory and
+// reach the backup as JSON fields. The envelope is `[4-byte LE pub_len][pub JSON][ciphertext]`
+// and the cipher is XChaCha20Poly1305 under a scrypt-derived key — the bindings' own
+// construction, replicated here so a backup reads without them. The decrypted payload is
+// kept in memory; only the consignments are written, into the work directory that is deleted
+// before this process exits.
+
+const WASM_BACKUP_VERSION: u8 = 1;
+
+#[derive(serde::Deserialize)]
+struct WasmPubData {
+    salt: String,
+    nonce: String,
+    version: u8,
+}
+
+#[derive(serde::Deserialize)]
+struct WasmArtifacts {
+    #[serde(default)]
+    consignment_bytes: HashMap<String, Vec<u8>>,
+}
+
+#[derive(serde::Deserialize)]
+struct WasmPayload {
+    #[serde(default)]
+    transfer_artifacts: HashMap<String, WasmArtifacts>,
+    #[serde(default)]
+    received_consignments: HashMap<String, Vec<u8>>,
+}
+
+/// A native backup is a zip (`PK`); a wasm one starts with the byte length of its public
+/// JSON, which then opens with `{`.
+fn looks_like_wasm_backup(data: &[u8]) -> bool {
+    data.len() >= 6 && &data[..2] != b"PK" && data[4] == b'{'
+}
+
+fn wasm_envelope(data: &[u8]) -> Result<(WasmPubData, &[u8]), String> {
+    if data.len() < 5 {
+        return Err("the file is too short to be a wallet backup".to_string());
+    }
+    let pub_len = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    if data.len() < 4 + pub_len {
+        return Err("the file is truncated".to_string());
+    }
+    let pub_data: WasmPubData = serde_json::from_slice(&data[4..4 + pub_len])
+        .map_err(|_| "the file does not carry wallet backup metadata".to_string())?;
+    Ok((pub_data, &data[4 + pub_len..]))
+}
+
+fn wasm_derive_key(password: &str, salt_b64: &str) -> Result<[u8; 32], String> {
+    use scrypt::password_hash::{PasswordHasher, Salt};
+    let salt = Salt::from_b64(salt_b64).map_err(|e| format!("the backup salt is not valid: {e}"))?;
+    let password_hash = scrypt::Scrypt
+        .hash_password_customized(password.as_bytes(), None, None, scrypt::Params::default(), salt)
+        .map_err(|e| format!("the key could not be derived: {e}"))?;
+    let hash = password_hash
+        .hash
+        .ok_or_else(|| "no key came out of the password".to_string())?;
+    let bytes = hash.as_bytes();
+    if bytes.len() != 32 {
+        return Err("the derived key has the wrong length".to_string());
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(bytes);
+    Ok(key)
+}
+
+fn wasm_decrypt(ciphertext: &[u8], key: &[u8; 32], nonce_hex: &str) -> Result<Vec<u8>, ()> {
+    use chacha20poly1305::{KeyInit, XChaCha20Poly1305, aead::Aead};
+    let nonce_bytes = hex::decode(nonce_hex).map_err(|_| ())?;
+    if nonce_bytes.len() != 24 {
+        return Err(());
+    }
+    let key_ga = generic_array::GenericArray::clone_from_slice(key);
+    let cipher = XChaCha20Poly1305::new(&key_ga);
+    cipher
+        .decrypt(generic_array::GenericArray::from_slice(&nonce_bytes), ciphertext)
+        .map_err(|_| ())
+}
+
+/// Read a browser wasm wallet backup and record its consignments. The sent ones come out of
+/// `transfer_artifacts` keyed by witness txid and asset, the received ones out of
+/// `received_consignments` keyed by recipient.
+fn wasm_collect(
+    data: &[u8],
+    password: &str,
+    work: &Path,
+    found: &mut Vec<Found>,
+) -> Result<(), String> {
+    let (pub_data, ciphertext) = wasm_envelope(data)?;
+    if pub_data.version != WASM_BACKUP_VERSION {
+        return Err(format!("backup version {} is not supported", pub_data.version));
+    }
+    let key = wasm_derive_key(password, &pub_data.salt)?;
+    let plaintext = wasm_decrypt(ciphertext, &key, &pub_data.nonce).map_err(|_| {
+        "the backup could not be read: decryption failed\n\nA wrong password reads as a decryption failure.".to_string()
+    })?;
+    let payload: WasmPayload = serde_json::from_slice(&plaintext)
+        .map_err(|e| format!("the backup payload is not understood: {e}"))?;
+
+    let mut n = 0u32;
+    for artifacts in payload.transfer_artifacts.values() {
+        for (asset_id, bytes) in &artifacts.consignment_bytes {
+            n += 1;
+            let path = work.join(format!("wasm-sent-{n}"));
+            fs::write(&path, bytes).map_err(|e| format!("cannot write {:?}: {e}", path))?;
+            found.push(Found { path, kind: Kind::Sent, label: asset_id.clone() });
+        }
+    }
+    for (recipient_id, bytes) in &payload.received_consignments {
+        n += 1;
+        let path = work.join(format!("wasm-received-{n}"));
+        fs::write(&path, bytes).map_err(|e| format!("cannot write {:?}: {e}", path))?;
+        found.push(Found { path, kind: Kind::Received, label: recipient_id.clone() });
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let args = parse_args()?;
     if !args.backup.is_file() {
@@ -519,18 +645,23 @@ fn run() -> Result<(), String> {
 }
 
 fn extract(args: &Args, password: &str, work: &Path) -> Result<(), String> {
-    let backup = args
-        .backup
-        .to_str()
-        .ok_or("the backup path is not valid UTF-8")?;
-    let target = work.to_str().ok_or("the working path is not valid UTF-8")?;
-
-    eprintln!("Reading the backup...");
-    rgb_lib::wallet::restore_backup(backup, password, target)
-        .map_err(|e| format!("the backup could not be read: {e}\n\nA wrong password reads as a decryption failure."))?;
+    let raw = fs::read(&args.backup).map_err(|e| format!("cannot read {:?}: {e}", args.backup))?;
 
     let mut found = Vec::new();
-    collect(work, &mut found).map_err(|e| format!("cannot read the restored wallet: {e}"))?;
+    if looks_like_wasm_backup(&raw) {
+        eprintln!("Reading the backup (browser wasm wallet)...");
+        wasm_collect(&raw, password, work, &mut found)?;
+    } else {
+        let backup = args
+            .backup
+            .to_str()
+            .ok_or("the backup path is not valid UTF-8")?;
+        let target = work.to_str().ok_or("the working path is not valid UTF-8")?;
+        eprintln!("Reading the backup...");
+        rgb_lib::wallet::restore_backup(backup, password, target)
+            .map_err(|e| format!("the backup could not be read: {e}\n\nA wrong password reads as a decryption failure."))?;
+        collect(work, &mut found).map_err(|e| format!("cannot read the restored wallet: {e}"))?;
+    }
     if found.is_empty() {
         eprintln!("No consignments in this backup.");
         eprintln!("A wallet that has never issued, sent or received an asset holds none.");
