@@ -46,7 +46,7 @@ The backup shape is detected from the file: the data-directory archive a native 
 or the encrypted JSON a browser wasm wallet writes.
 
 ```sh
-consignment-export wallet-backup.rgb_backup
+consignment-export example.rgb_backup
 ```
 
 The password is read from `--password-file`, from `CONSIGNMENT_BACKUP_PASSWORD`, or from the
